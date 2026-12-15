@@ -16,6 +16,127 @@ export interface Env {
 }
 
 /**
+ * Canonical ChittyID minting.
+ *
+ * ChittyIDs are NEVER generated locally under any circumstances. The only
+ * source of a ChittyID is the canonical mint at https://id.chitty.cc/mint
+ * (copy target: chittyos/chittycan src/lib/chittyid.ts). The returned ID is
+ * used verbatim — never constructed, corrected, or re-checksummed locally.
+ *
+ * Entity-type mapping (legacy ApprovalParams type -> canonical mint code,
+ * @canon: chittycanon://gov/governance#core-types — P/L/T/E/A =
+ * Person/Place/Thing/Event/Authority; canonical ID format
+ * VV-R-JJJ-SSSS-T-YYMM-L-CC with the entity type at segment 5):
+ *   - 'user'    (legacy group U) -> 'P' (Person, natural)
+ *   - 'service' (legacy group S) -> 'P' (Person, Synthetic characterization —
+ *     services/agents are actors with agency; cf. chittycan's context type
+ *     and chittyconnect's legacy ACTOR/CONTEXT -> Person mapping)
+ *   - 'device'  (legacy group D) -> 'T' (Thing — a device is a physical thing)
+ */
+const CHITTY_ID_BASE_URL = 'https://id.chitty.cc'
+const MINT_PATH = '/mint'
+const MINT_TIMEOUT_MS = 5000
+
+const CANONICAL_ENTITY_TYPE: Record<ApprovalParams['entityType'], string> = {
+  user: 'P',
+  service: 'P',
+  device: 'T'
+}
+
+/**
+ * Mint a ChittyID from the canonical mint for the given approval entity type.
+ *
+ * allowProvisional: false semantics, enforced twice:
+ *   - the request body carries `allowProvisional: false`, so the mint's
+ *     server-side breaker fails closed (503, no ID) instead of issuing a
+ *     marked trust-0 provisional when the mint engine is unavailable;
+ *   - any `fallback: true` / `provisional: true` response is rejected here
+ *     regardless. A provisioned identity is persisted to KV as the record's
+ *     permanent ChittyID, so it cannot be a provisional.
+ *
+ * Throws on: unreachable mint, non-2xx, non-JSON body, unrecognised response
+ * shape, malformed (non-8-segment) ID, an entity type other than the one
+ * requested, or a provisional response. The throw propagates out of the
+ * workflow step, so provisioning fails visibly and nothing is persisted as
+ * provisioned. No error message embeds a ChittyID.
+ */
+async function mintChittyId(entityType: ApprovalParams['entityType']): Promise<string> {
+  const canonicalType = CANONICAL_ENTITY_TYPE[entityType]
+  const url = `${CHITTY_ID_BASE_URL}${MINT_PATH}`
+  const controller = new AbortController()
+  const timeoutId = setTimeout(() => controller.abort(), MINT_TIMEOUT_MS)
+
+  let result: Record<string, unknown>
+  try {
+    let response: Response
+    try {
+      response = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ entityType: canonicalType, allowProvisional: false }),
+        signal: controller.signal
+      })
+    } catch (error: unknown) {
+      const detail = error instanceof Error ? error.message : String(error)
+      throw new Error(
+        `ChittyID mint unreachable (POST ${url}): ${detail}. ChittyIDs are never generated locally and no compliant fallback exists.`
+      )
+    }
+
+    if (!response.ok) {
+      throw new Error(
+        `ChittyID mint refused the request (POST ${url} -> HTTP ${response.status}). ChittyIDs are never generated locally and no compliant fallback exists.`
+      )
+    }
+
+    try {
+      result = (await response.json()) as Record<string, unknown>
+    } catch (error: unknown) {
+      const detail = error instanceof Error ? error.message : String(error)
+      throw new Error(`ChittyID mint returned a non-JSON body (POST ${url}): ${detail}.`)
+    }
+  } finally {
+    clearTimeout(timeoutId)
+  }
+
+  // Server-side breaker: a marked trust-0 provisional that reconciles on
+  // next verification. Refused here — a persisted provisioning ID cannot
+  // be a provisional (allowProvisional: false).
+  if (result.fallback === true || result.provisional === true) {
+    const errorCode = result.errorCode !== undefined ? String(result.errorCode) : 'unknown'
+    throw new Error(
+      `ChittyID mint issued a provisional ID, errorCode=${errorCode}. ` +
+        `Refusing it: a provisioned, persisted identity cannot be provisional.`
+    )
+  }
+
+  const chittyId = result.chittyId
+  if (result.success !== true || typeof chittyId !== 'string' || chittyId.length === 0) {
+    throw new Error(
+      `ChittyID mint returned an unrecognised response shape (POST ${url}); keys: ${Object.keys(result).join(', ')}.`
+    )
+  }
+
+  const segments = chittyId.split('-')
+  if (segments.length !== 8) {
+    throw new Error(
+      `ChittyID mint returned a malformed ID: expected 8 dash-separated segments, got ${segments.length}. The mint must be fixed.`
+    )
+  }
+
+  const issuedType = segments[4]
+  if (issuedType !== canonicalType) {
+    throw new Error(
+      `ChittyID mint issued entity type '${issuedType}', expected '${canonicalType}' for entityType '${entityType}'. ` +
+        `Refusing it: the ID is not corrected client-side — the mint must be fixed ` +
+        `(@canon: chittycanon://gov/governance#core-types).`
+    )
+  }
+
+  return chittyId
+}
+
+/**
  * ApprovalWorkflow - Durable multi-step approval provisioning
  *
  * Steps:
@@ -93,8 +214,10 @@ export class ApprovalWorkflow extends WorkflowEntrypoint<Env, ApprovalParams> {
 
       // Check if approved (in real impl, this would be set by approver action)
       if (record.status === 'approved') {
-        // Generate ChittyID - format: VV-G-LLL-SSSS-T-YM-C-X
-        const chittyId = generateChittyId(entityType)
+        // Mint the ChittyID from the canonical mint (id.chitty.cc). Throws
+        // on any mint failure or provisional response, failing this step
+        // visibly; no locally constructed ID is ever persisted.
+        const chittyId = await mintChittyId(entityType)
 
         // Update record with provisioned identity
         record.status = 'provisioned'
@@ -144,23 +267,6 @@ export class ApprovalWorkflow extends WorkflowEntrypoint<Env, ApprovalParams> {
       completedAt: new Date().toISOString()
     }
   }
-}
-
-/**
- * Generate a ChittyID in format: VV-G-LLL-SSSS-T-YM-C-X
- * Simplified version - real impl should use ChittyID service
- */
-function generateChittyId(entityType: string): string {
-  const version = '01'
-  const group = entityType === 'user' ? 'U' : entityType === 'service' ? 'S' : 'D'
-  const location = 'USA'
-  const sequence = Math.random().toString(36).substring(2, 6).toUpperCase()
-  const tier = '0'
-  const yearMonth = new Date().toISOString().slice(2, 7).replace('-', '')
-  const checksum = 'A'
-  const suffix = 'X'
-
-  return `${version}-${group}-${location}-${sequence}-${tier}-${yearMonth}-${checksum}-${suffix}`
 }
 
 export default ApprovalWorkflow
