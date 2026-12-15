@@ -66,35 +66,37 @@ async function mintChittyId(entityType: ApprovalParams['entityType']): Promise<s
   const controller = new AbortController()
   const timeoutId = setTimeout(() => controller.abort(), MINT_TIMEOUT_MS)
 
-  let response: Response
-  try {
-    response = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ entityType: canonicalType, allowProvisional: false }),
-      signal: controller.signal
-    })
-  } catch (error: unknown) {
-    const detail = error instanceof Error ? error.message : String(error)
-    throw new Error(
-      `ChittyID mint unreachable (POST ${url}): ${detail}. ChittyIDs are never generated locally and no compliant fallback exists.`
-    )
-  } finally {
-    clearTimeout(timeoutId)
-  }
-
-  if (!response.ok) {
-    throw new Error(
-      `ChittyID mint refused the request (POST ${url} -> HTTP ${response.status}). ChittyIDs are never generated locally and no compliant fallback exists.`
-    )
-  }
-
   let result: Record<string, unknown>
   try {
-    result = (await response.json()) as Record<string, unknown>
-  } catch (error: unknown) {
-    const detail = error instanceof Error ? error.message : String(error)
-    throw new Error(`ChittyID mint returned a non-JSON body (POST ${url}): ${detail}.`)
+    let response: Response
+    try {
+      response = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ entityType: canonicalType, allowProvisional: false }),
+        signal: controller.signal
+      })
+    } catch (error: unknown) {
+      const detail = error instanceof Error ? error.message : String(error)
+      throw new Error(
+        `ChittyID mint unreachable (POST ${url}): ${detail}. ChittyIDs are never generated locally and no compliant fallback exists.`
+      )
+    }
+
+    if (!response.ok) {
+      throw new Error(
+        `ChittyID mint refused the request (POST ${url} -> HTTP ${response.status}). ChittyIDs are never generated locally and no compliant fallback exists.`
+      )
+    }
+
+    try {
+      result = (await response.json()) as Record<string, unknown>
+    } catch (error: unknown) {
+      const detail = error instanceof Error ? error.message : String(error)
+      throw new Error(`ChittyID mint returned a non-JSON body (POST ${url}): ${detail}.`)
+    }
+  } finally {
+    clearTimeout(timeoutId)
   }
 
   // Server-side breaker: a marked trust-0 provisional that reconciles on
